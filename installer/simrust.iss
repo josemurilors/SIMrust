@@ -1,9 +1,9 @@
 ; Instalador de teste. Gerar com:
 ;   cargo build --release
 ;   iscc installer\simrust.iss
-; Não leva nenhuma DLL: o programa usa as do SIM Next instalado.
+; Leva as DLLs do FFmpeg que o build copiou para target\release.
 
-#define Versao "0.2.0"
+#define Versao "0.3.0"
 
 [Setup]
 AppId={{7B0F3C52-9D4A-4E61-A8C7-2F5E91D6B3A4}
@@ -31,6 +31,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\target\release\simrust.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\avcodec-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\avutil-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\swresample-*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "LICENSE-FFmpeg.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\third_party\ffmpeg\LICENSE.txt"; DestDir: "{app}"; DestName: "LICENSE-FFmpeg-LGPL.txt"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\SimRust"; Filename: "{app}\simrust.exe"
@@ -38,13 +43,3 @@ Name: "{autodesktop}\SimRust"; Filename: "{app}\simrust.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\simrust.exe"; Description: "{cm:LaunchProgram,SimRust}"; Flags: nowait postinstall skipifsilent
-
-[Code]
-function InitializeSetup: Boolean;
-begin
-  Result := True;
-  // mesmo caminho fixo de SDK_DIR em src\sdk.rs
-  if not FileExists(ExpandConstant('{commonpf64}\Intelbras\SIMNext\SIM Next\dhnetsdk.dll')) then
-    SuppressibleMsgBox('O SIM Next não foi encontrado. O SimRust usa as DLLs dele e só funciona com o SIM Next instalado.',
-      mbInformation, MB_OK, IDOK);
-end;

@@ -1,0 +1,11 @@
+O SimRust usa o FFmpeg (https://ffmpeg.org) nas DLLs avcodec, avutil e swresample,
+distribuídas sem alteração, sob a GNU Lesser General Public License, versão 3
+(texto em LICENSE-FFmpeg-LGPL.txt; ela complementa a GPL 3:
+https://www.gnu.org/licenses/gpl-3.0.txt).
+
+Versão: n9.1-7-gb19b76de55, build win64-lgpl-shared de BtbN/FFmpeg-Builds.
+Código-fonte do FFmpeg: https://github.com/FFmpeg/FFmpeg/tree/b19b76de55
+Como as DLLs são compiladas: https://github.com/BtbN/FFmpeg-Builds
+Download usado: https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-lgpl-shared-9.1.zip
+
+As DLLs podem ser substituídas por outra compilação compatível do FFmpeg.

@@ -3,3 +3,7 @@
 # notas de trabalho, fora do repositório público
 /docs/superpowers
 /icons/icon-work/*.png
+# protótipo descartável (inclui a libmpv, 116 MB)
+/proto
+# FFmpeg baixado por scripts/get-ffmpeg.ps1
+/third_party

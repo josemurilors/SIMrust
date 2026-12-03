@@ -1,21 +1,22 @@
-//! Telas de login e do mosaico. Nunca chama o SDK: fala com a thread por comandos.
+//! Telas de login e do mosaico. Nunca fala com o NVR: manda comandos à thread das câmeras.
 
-use crate::layout::{self, Area, Grid, Mode, SLOTS, Streams};
+use crate::layout::{self, Area, Grid, Mode, SLOTS, Streams, View};
 use crate::player::{Engine, Stream};
-use crate::sdk::Api;
-use crate::session::{self, Credentials};
+use crate::nvr::{self, Credentials};
 use crate::store::{self, Config};
 use crate::video_window::{self, VideoWindow};
 use crate::worker::{self, Command, Event};
 use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use std::sync::Arc;
+use std::collections::BTreeSet;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const CAPTION: f32 = 18.0;
 /// Largura do botão de stream na legenda.
 const SWITCH: f32 = 100.0;
+/// Largura do botão de som, nas câmeras que têm.
+const SOUND: f32 = 70.0;
 const RETRY_TILE: Duration = Duration::from_secs(10);
 
 enum Status {
@@ -36,13 +37,13 @@ struct Link {
 }
 
 pub struct App {
-    api: Arc<Api>,
     windows: Vec<VideoWindow>,
     placed: Vec<Option<(i32, i32, i32, i32)>>,
     link: Option<Link>,
 
     host: String,
-    port: String,
+    rtsp_port: String,
+    web_port: String,
     user: String,
     password: String,
     connecting: bool,
@@ -57,23 +58,30 @@ pub struct App {
     /// O que já foi pedido à thread, e como está.
     slots: Vec<Option<(usize, Stream, Status)>>,
     streams: Streams,
+    /// Câmeras que o usuário tirou do mosaico: nada é pedido ao NVR por elas.
+    disabled: BTreeSet<usize>,
+    /// Câmeras que enviam som, e a que está tocando (uma por vez; começa desligado).
+    has_audio: BTreeSet<usize>,
+    listening: Option<usize>,
+    /// Parar o vídeo quando a janela fica fora de foco.
+    auto_pause: bool,
 }
 
 impl App {
-    pub fn new(api: Arc<Api>) -> Self {
+    pub fn new() -> Self {
         let config = store::load_config(&store::config_path());
         let password = config.as_ref().and_then(|c| store::load_password(&store::target(c)));
-        let (host, port, user) = match config {
-            Some(c) => (c.host, c.port.to_string(), c.user),
-            None => (String::new(), "37777".into(), String::new()),
+        let (host, rtsp_port, web_port, user) = match config {
+            Some(c) => (c.host, c.rtsp_port.to_string(), c.web_port.to_string(), c.user),
+            None => (String::new(), "554".into(), "80".into(), String::new()),
         };
         Self {
-            api,
             windows: Vec::new(),
-            placed: vec![None; SLOTS],
+            placed: vec![None; SLOTS + 1],
             link: None,
             host,
-            port,
+            rtsp_port,
+            web_port,
             user,
             password: password.unwrap_or_default(),
             connecting: false,
@@ -83,7 +91,11 @@ impl App {
             grid: Grid::Four,
             page: 0,
             zoom: None,
-            slots: (0..SLOTS).map(|_| None).collect(),
+            slots: (0..=SLOTS).map(|_| None).collect(),
+            disabled: store::load_disabled(&store::disabled_path()),
+            has_audio: BTreeSet::new(),
+            listening: None,
+            auto_pause: store::load_pause(&store::pause_path()),
             streams: {
                 let mut streams = Streams::default();
                 streams.modes = store::load_modes(&store::modes_path());
@@ -92,18 +104,20 @@ impl App {
         }
     }
 
-    /// Cria as janelas de vídeo e a thread do SDK no primeiro quadro, quando já há HWND.
+    /// Cria as janelas de vídeo e a thread das câmeras no primeiro quadro, quando já há HWND.
     fn start_link(&mut self, ctx: &egui::Context, frame: &eframe::Frame) -> Result<(), String> {
         let handle = frame.window_handle().map_err(|e| e.to_string())?;
         let RawWindowHandle::Win32(h) = handle.as_raw() else {
             return Err("janela sem HWND".into());
         };
-        let windows: Result<Vec<_>, _> = (0..SLOTS).map(|_| VideoWindow::new(h.hwnd.get())).collect();
+        // o último é o da câmera ampliada
+        let windows: Result<Vec<_>, _> = (0..=SLOTS).map(|_| VideoWindow::new(h.hwnd.get())).collect();
         self.windows = windows.map_err(|code| format!("falha ao criar janela de vídeo ({code})"))?;
         let hwnds = self.windows.iter().map(|w| w.hwnd).collect();
         let ctx = ctx.clone();
-        let (commands, events, done) = worker::spawn(self.api.clone(), hwnds, move || ctx.request_repaint());
+        let (commands, events, done) = worker::spawn(hwnds, move || ctx.request_repaint());
         self.link = Some(Link { commands, events, done });
+        self.send(Command::AutoPause(self.auto_pause));
         Ok(())
     }
 
@@ -124,6 +138,8 @@ impl App {
                     self.password.clear();
                     self.channels = Some(channels);
                     self.streams.forget_failures();
+                    self.has_audio.clear();
+                    self.listening = None;
                 }
                 Event::ConnectFailed(message) => {
                     self.connecting = false;
@@ -139,8 +155,20 @@ impl App {
                         self.streams.failed(channel, stream);
                     }
                 }
+                Event::NoSub { channel } => self.streams.no_sub(channel),
+                Event::Paused => {
+                    self.slots.iter_mut().flatten().for_each(|(_, _, status)| *status = Status::Connecting);
+                }
+                Event::HasAudio { channel } => {
+                    self.has_audio.insert(channel);
+                }
+                Event::AudioFailed(message) => {
+                    self.listening = None;
+                    self.message = Some(format!("Áudio: {message}"));
+                }
                 Event::Disconnected => {
                     self.lost = true;
+                    self.listening = None;
                     // numa queda todos param; isso não é defeito do stream
                     self.streams.forget_failures();
                     self.slots.iter_mut().flatten().for_each(|(_, _, status)| *status = Status::Connecting);
@@ -156,12 +184,13 @@ impl App {
                     self.slots.iter_mut().for_each(|s| *s = None);
                 }
                 Event::ReconnectFailed(message) => {
+                    self.listening = None;
                     self.channels = None;
                     self.lost = false;
                     self.connecting = false;
                     self.zoom = None;
                     self.page = 0;
-                    for slot in 0..SLOTS {
+                    for slot in 0..=SLOTS {
                         self.slots[slot] = None;
                         self.place(slot, None);
                     }
@@ -183,20 +212,22 @@ impl App {
     }
 
     fn credentials(&self) -> Result<Credentials, String> {
+        let port = |text: &str| text.trim().parse().map_err(|_| "Porta: use um número de 1 a 65535".to_string());
         let c = Credentials {
             host: self.host.trim().to_string(),
-            port: self.port.trim().parse().map_err(|_| "Porta: use um número de 1 a 65535".to_string())?,
+            rtsp_port: port(&self.rtsp_port)?,
+            web_port: port(&self.web_port)?,
             user: self.user.trim().to_string(),
             password: self.password.clone(),
         };
-        session::validate(&c)?;
+        nvr::validate(&c)?;
         Ok(c)
     }
 
     /// Só depois do login aceito: senha errada não é guardada.
     fn remember(&self) -> Result<(), String> {
         let c = self.credentials()?;
-        let config = Config { host: c.host, port: c.port, user: c.user };
+        let config = Config { host: c.host, rtsp_port: c.rtsp_port, web_port: c.web_port, user: c.user };
         store::save_config(&store::config_path(), &config)
             .map_err(|e| format!("Conectado, mas a configuração não foi salva: {e}"))?;
         store::save_password(&store::target(&config), &c.password)
@@ -211,7 +242,8 @@ impl App {
                 egui::Grid::new("login").num_columns(2).show(ui, |ui| {
                     for (label, value, secret) in [
                         ("IP ou domínio", &mut self.host, false),
-                        ("Porta", &mut self.port, false),
+                        ("Porta de vídeo (RTSP)", &mut self.rtsp_port, false),
+                        ("Porta web", &mut self.web_port, false),
                         ("Usuário", &mut self.user, false),
                         ("Senha", &mut self.password, true),
                     ] {
@@ -247,6 +279,31 @@ impl App {
         self.zoom = if self.zoom == Some(channel) { None } else { Some(channel) };
     }
 
+    /// As câmeras que o mosaico mostra.
+    fn visible(&self, channels: usize) -> Vec<usize> {
+        (0..channels).filter(|i| !self.disabled.contains(i)).collect()
+    }
+
+    fn set_enabled(&mut self, channel: usize, on: bool) {
+        if on {
+            self.disabled.remove(&channel);
+            self.streams.retry(channel);
+        } else {
+            self.disabled.insert(channel);
+            if self.zoom == Some(channel) {
+                self.zoom = None;
+            }
+        }
+        if let Err(e) = store::save_disabled(&store::disabled_path(), &self.disabled) {
+            self.message = Some(format!("A escolha de câmeras não foi salva: {e}"));
+        }
+    }
+
+    fn listen(&mut self, channel: Option<usize>) {
+        self.listening = channel;
+        self.send(Command::Listen(channel));
+    }
+
     fn side_panel(&mut self, ui: &mut egui::Ui, channels: &[String]) {
         egui::Panel::left("canais").show(ui, |ui| {
             ui.heading("Canais");
@@ -258,8 +315,9 @@ impl App {
                     }
                 }
             });
-            self.page = layout::clamp_page(self.page, channels.len(), self.grid);
-            let pages = layout::page_count(channels.len(), self.grid);
+            let shown = self.visible(channels.len()).len();
+            self.page = layout::clamp_page(self.page, shown, self.grid);
+            let pages = layout::page_count(shown, self.grid);
             ui.add_enabled_ui(self.zoom.is_none(), |ui| {
                 ui.horizontal(|ui| {
                     if ui.add_enabled(self.page > 0, egui::Button::new("‹ Anterior")).clicked() {
@@ -271,6 +329,15 @@ impl App {
                     }
                 });
             });
+            let pause = ui
+                .checkbox(&mut self.auto_pause, "Pausar fora de foco")
+                .on_hover_text("Para o vídeo 15 s depois de a janela perder o foco; o som continua");
+            if pause.changed() {
+                self.send(Command::AutoPause(self.auto_pause));
+                if let Err(e) = store::save_pause(&store::pause_path(), self.auto_pause) {
+                    self.message = Some(format!("A opção de pausa não foi salva: {e}"));
+                }
+            }
             if self.zoom.is_some() && ui.button("Voltar ao mosaico").clicked() {
                 self.zoom = None;
             }
@@ -280,12 +347,20 @@ impl App {
             ui.separator();
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for (i, name) in channels.iter().enumerate() {
-                    let item = ui.selectable_label(self.zoom == Some(i), name);
-                    // duplo clique com o mouse, Enter pelo teclado
-                    let enter = item.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                    if item.double_clicked() || enter {
-                        self.toggle_zoom(i);
-                    }
+                    let mut on = !self.disabled.contains(&i);
+                    ui.horizontal(|ui| {
+                        let check = ui.checkbox(&mut on, "");
+                        let item = ui.add_enabled(on, egui::Button::selectable(self.zoom == Some(i), name));
+                        let check = check.labelled_by(item.id).on_hover_text("Mostrar esta câmera no mosaico");
+                        if check.changed() {
+                            self.set_enabled(i, on);
+                        }
+                        // duplo clique com o mouse, Enter pelo teclado
+                        let enter = item.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if on && (item.double_clicked() || enter) {
+                            self.toggle_zoom(i);
+                        }
+                    });
                 }
             });
         });
@@ -300,15 +375,30 @@ impl App {
             let area = Area { x: area.left(), y: area.top(), w: area.width(), h: area.height() };
             let grid = if self.zoom.is_some() { Grid::One } else { self.grid };
             let cells = layout::cells(area, grid);
-            let wanted = layout::wanted(channels.len(), self.grid, self.page, self.zoom);
+            let wanted = layout::wanted(&self.visible(channels.len()), self.grid, self.page, self.zoom, &self.streams);
             let ppp = ui.ctx().pixels_per_point();
 
-            for slot in 0..SLOTS {
-                let cell = cells.get(slot).map(|c| {
-                    egui::Rect::from_min_size(egui::pos2(c.x, c.y), egui::vec2(c.w, c.h)).shrink(2.0)
-                });
+            // ampliada: mostra o principal; até ele chegar, a imagem que o mosaico já está tocando
+            let zoom = self.zoom;
+            let playing = |app: &App, slot: usize| {
+                matches!(&app.slots[slot], Some((c, _, Status::Playing(_))) if Some(*c) == zoom)
+            };
+            let in_grid = zoom.and_then(|z| wanted[..SLOTS].iter().position(|w| w.is_some_and(|w| w.0 == z)));
+            let grid_has_picture = in_grid.is_some_and(|g| playing(self, g));
+            let enlarged = zoom.map(|_| match in_grid {
+                _ if playing(self, SLOTS) => SLOTS,
+                Some(g) if grid_has_picture || wanted[SLOTS].is_none() => g,
+                _ => SLOTS,
+            });
+
+            for slot in 0..=SLOTS {
+                let cell = match enlarged {
+                    Some(shown) => cells.first().filter(|_| slot == shown),
+                    None => cells.get(slot),
+                }
+                .map(|c| egui::Rect::from_min_size(egui::pos2(c.x, c.y), egui::vec2(c.w, c.h)).shrink(2.0));
                 // posiciona antes de pedir o stream, para o decodificador nascer no tamanho certo
-                let video = cell.zip(wanted[slot]).map(|(cell, _)| {
+                let video = cell.filter(|_| enlarged.is_some() || wanted[slot].is_some()).map(|cell| {
                     let v = Area {
                         x: cell.left(),
                         y: cell.top() + CAPTION,
@@ -318,7 +408,8 @@ impl App {
                     layout::to_pixels(v, ppp)
                 });
                 self.place(slot, video);
-                self.request(slot, wanted[slot]);
+                // com a imagem do mosaico na tela, o principal não precisa do extra enquanto carrega
+                self.request(slot, wanted[slot], !(slot == SLOTS && grid_has_picture));
                 if let Some((_, _, Status::Failed(_, at))) = &self.slots[slot]
                     && !self.lost
                 {
@@ -335,26 +426,66 @@ impl App {
                         (Mode::Main, _) => "Principal",
                         (Mode::Sub, _) => "Extra",
                     };
+                    let view = video_window::view_of(self.windows[slot].hwnd);
                     let state = match status {
+                        Status::Connecting if self.streams.preview(*channel, *stream) => "carregando principal",
                         Status::Connecting => "Conectando…",
                         Status::Playing(Engine::Hardware) => "GPU",
                         Status::Playing(Engine::Software) => "CPU",
                         Status::Failed(message, _) => message,
                     };
+                    let loading = enlarged == Some(slot)
+                        && slot != SLOTS
+                        && matches!(self.slots[SLOTS], Some((_, _, Status::Connecting)));
+                    let state = if loading { format!("{state}, carregando principal") } else { state.to_string() };
                     let caption = egui::Rect::from_min_size(cell.min, egui::vec2(cell.width(), CAPTION));
-                    let (name_area, switch_area) = caption.split_left_right_at_x(caption.right() - SWITCH);
+                    // em quadros estreitos o botão não toma o lugar todo do nome
+                    let switch = SWITCH.min(caption.width() / 2.0);
+                    let (name_area, switch_area) = caption.split_left_right_at_x(caption.right() - switch);
+                    let sound = if self.has_audio.contains(channel) { switch.min(SOUND) } else { 0.0 };
+                    let (name_area, sound_area) = name_area.split_left_right_at_x(name_area.right() - sound);
                     ui.painter_at(name_area).text(
                         caption.left_center() + egui::vec2(4.0, 0.0),
                         egui::Align2::LEFT_CENTER,
-                        format!("{} — {state}", channels[*channel]),
+                        match view.zoom > 1.0 {
+                            true => format!("{} — {state} {:.1}x", channels[*channel], view.zoom),
+                            false => format!("{} — {state}", channels[*channel]),
+                        },
                         egui::FontId::proportional(13.0),
                         ui.visuals().text_color(),
                     );
                     let channel = *channel;
                     // a janela de vídeo deixa o mouse passar, então o clique chega aqui
-                    if ui.interact(cell, ui.scope_id().with(slot), egui::Sense::click()).double_clicked() {
+                    // um nome só para a ampliada: trocar de janela no meio não perde o clique duplo
+                    let id = if enlarged.is_some() { SLOTS + 1 } else { slot };
+                    let tile = ui.interact(cell, ui.scope_id().with(id), egui::Sense::click_and_drag());
+                    if tile.double_clicked() {
                         self.toggle_zoom(channel);
                         ui.ctx().request_repaint();
+                    }
+                    // zoom na imagem: roda aproxima o ponto sob o cursor, arrastar move
+                    let video = egui::Rect::from_min_max(cell.min + egui::vec2(0.0, CAPTION), cell.max);
+                    let (wheel, pointer) = ui.input(|i| (i.smooth_scroll_delta.y, i.pointer.hover_pos()));
+                    let mut new = view;
+                    if let Some(p) = pointer.filter(|p| tile.hovered() && video.contains(*p) && wheel != 0.0) {
+                        let at = (p - video.min) / video.size();
+                        new = new.zoom_at(at.x, at.y, (wheel / 200.0).exp());
+                    }
+                    if tile.dragged() {
+                        let moved = tile.drag_delta() / video.size();
+                        new = new.pan(moved.x, moved.y);
+                    }
+                    if new != view {
+                        video_window::set_view(self.windows[slot].hwnd, new);
+                        ui.ctx().request_repaint();
+                    }
+                    if sound > 0.0 {
+                        let on = self.listening == Some(channel);
+                        let text = egui::RichText::new(if on { "Parar som" } else { "Ouvir" }).size(12.0);
+                        let button = egui::Button::new(text).small().selected(on);
+                        if ui.put(sound_area, button).on_hover_text("Som desta câmera").clicked() {
+                            self.listen((!on).then_some(channel));
+                        }
                     }
                     // depois do quadro, para o clique ser do botão; fica na legenda porque
                     // um menu suspenso ficaria escondido atrás da janela de vídeo
@@ -367,6 +498,16 @@ impl App {
                         ui.ctx().request_repaint();
                     }
                 }
+            }
+            // o som não continua de uma câmera que saiu da tela
+            if let Some(channel) = self.listening
+                && !wanted.iter().flatten().any(|w| w.0 == channel)
+            {
+                self.listen(None);
+            }
+            // o zoom feito na imagem do mosaico continua quando o principal assume
+            if let Some(shown) = enlarged.filter(|&s| s != SLOTS && wanted[SLOTS].is_some()) {
+                video_window::set_view(self.windows[SLOTS].hwnd, video_window::view_of(self.windows[shown].hwnd));
             }
         });
     }
@@ -383,7 +524,7 @@ impl App {
     }
 
     /// Manda Start/Stop só quando o que o quadro deve mostrar muda, ou para tentar de novo.
-    fn request(&mut self, slot: usize, preferred: Option<(usize, Stream)>) {
+    fn request(&mut self, slot: usize, preferred: Option<(usize, Stream)>, allow_preview: bool) {
         let current = self.slots[slot].as_ref().map(|(channel, stream, _)| (*channel, *stream));
         let failed_for = match &self.slots[slot] {
             // durante uma queda, quem reabre os quadros é o Reconnected
@@ -403,7 +544,12 @@ impl App {
         }
         match wanted {
             Some((channel, stream)) => {
-                self.send(Command::Start { slot, channel, stream });
+                let preview = allow_preview && self.streams.preview(channel, stream);
+                // outra câmera no quadro começa sem zoom; trocar só o stream mantém
+                if current.map(|c| c.0) != Some(channel) {
+                    video_window::set_view(self.windows[slot].hwnd, View::default());
+                }
+                self.send(Command::Start { slot, channel, stream, preview });
                 self.slots[slot] = Some((channel, stream, Status::Connecting));
             }
             None => {
@@ -436,7 +582,7 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.send(Command::Shutdown);
         if let Some(link) = &self.link {
-            // ao parar, a dhplay.dll manda mensagens às janelas de vídeo: é preciso atendê-las
+            // quem desenha pode mandar mensagens às janelas de vídeo ao parar: é preciso atendê-las
             video_window::wait_servicing_messages(&link.done, Duration::from_secs(3));
         }
     }

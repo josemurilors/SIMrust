@@ -1,0 +1,40 @@
+# Compila, testa e gera o instalador como artefato. Não publica release.
+name: build
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: FFmpeg
+        run: ./scripts/get-ffmpeg.ps1
+      - name: Testes
+        # O servidor do GitHub não tem placa de vídeo: os testes que desenham ficam de fora.
+        run: >
+          cargo test --locked --
+          --skip render::tests
+          --skip a_refused_stream_stops_everything
+          --skip the_sub_stream_shows
+          --skip a_sub_stream_that_does_not_answer
+          --skip the_sound_is_found
+          --skip video_stops_while_away
+      - name: Compilar
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~"
+          cargo build --release --locked
+      - name: Instalador
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\simrust.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SimRust-Setup
+          path: dist/*.exe

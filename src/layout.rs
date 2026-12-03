@@ -1,21 +1,25 @@
 //! Contas do mosaico.
 
 use crate::player::Stream;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// Número de janelas de vídeo: o maior mosaico.
-pub const SLOTS: usize = 16;
+pub const SLOTS: usize = 36;
 
-/// O que cada janela deve estar tocando. `zoom` é o canal ampliado, se houver.
-pub fn wanted(channels: usize, grid: Grid, page: usize, zoom: Option<usize>) -> Vec<Option<(usize, Stream)>> {
-    let mut slots = vec![None; SLOTS];
-    match zoom {
-        Some(channel) => slots[0] = Some((channel, Stream::Main)),
-        None => {
-            for (slot, channel) in page_channels(page, channels, grid).enumerate() {
-                slots[slot] = Some((channel, Stream::Sub));
-            }
+/// O que cada janela deve estar tocando. `visible` são as câmeras habilitadas; `zoom`, a ampliada, se houver.
+///
+/// O mosaico continua conectado enquanto uma câmera está ampliada (voltar é na hora); o principal dela
+/// usa o quadro à parte `SLOTS`, a não ser que o mosaico já esteja tocando o mesmo stream.
+pub fn wanted(visible: &[usize], grid: Grid, page: usize, zoom: Option<usize>, streams: &Streams) -> Vec<Option<(usize, Stream)>> {
+    let mut slots = vec![None; SLOTS + 1];
+    for (slot, &channel) in visible[page_channels(page, visible.len(), grid)].iter().enumerate() {
+        slots[slot] = Some((channel, Stream::Sub));
+    }
+    if let Some(channel) = zoom {
+        let on_page = slots.iter().flatten().any(|&(c, _)| c == channel);
+        if !(on_page && streams.pick(channel, Stream::Main) == streams.pick(channel, Stream::Sub)) {
+            slots[SLOTS] = Some((channel, Stream::Main));
         }
     }
     slots
@@ -34,6 +38,8 @@ pub enum Mode {
 pub struct Streams {
     pub modes: Vec<Mode>,
     failed: HashMap<usize, Stream>,
+    /// Câmeras cujo extra não respondeu.
+    no_sub: HashSet<usize>,
 }
 
 impl Streams {
@@ -46,10 +52,21 @@ impl Streams {
         match self.mode(channel) {
             Mode::Main => Stream::Main,
             Mode::Sub => Stream::Sub,
+            Mode::Auto if self.no_sub.contains(&channel) => Stream::Main,
             Mode::Auto if self.failed.get(&channel) != Some(&preferred) => preferred,
             Mode::Auto if preferred == Stream::Main => Stream::Sub,
             Mode::Auto => Stream::Main,
         }
+    }
+
+    /// Vale até fechar o programa.
+    pub fn no_sub(&mut self, channel: usize) {
+        self.no_sub.insert(channel);
+    }
+
+    /// `true`: mostrar o extra enquanto o principal não chega.
+    pub fn preview(&self, channel: usize, wanted: Stream) -> bool {
+        wanted == Stream::Main && !self.no_sub.contains(&channel)
     }
 
     /// Guarda só a primeira falha: se os dois falharem, não fica alternando sem pausa.
@@ -86,10 +103,12 @@ pub enum Grid {
     Four,
     Nine,
     Sixteen,
+    TwentyFive,
+    ThirtySix,
 }
 
 impl Grid {
-    pub const ALL: [Grid; 4] = [Grid::One, Grid::Four, Grid::Nine, Grid::Sixteen];
+    pub const ALL: [Grid; 6] = [Grid::One, Grid::Four, Grid::Nine, Grid::Sixteen, Grid::TwentyFive, Grid::ThirtySix];
 
     fn side(self) -> usize {
         match self {
@@ -97,11 +116,70 @@ impl Grid {
             Grid::Four => 2,
             Grid::Nine => 3,
             Grid::Sixteen => 4,
+            Grid::TwentyFive => 5,
+            Grid::ThirtySix => 6,
         }
     }
 
     pub fn tiles(self) -> usize {
         self.side() * self.side()
+    }
+}
+
+/// Zoom na imagem de um quadro: aproximação e canto superior esquerdo do trecho visível (frações da imagem).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct View {
+    pub zoom: f32,
+    x: f32,
+    y: f32,
+}
+
+impl Default for View {
+    fn default() -> View {
+        View { zoom: 1.0, x: 0.0, y: 0.0 }
+    }
+}
+
+impl View {
+    fn clamped(zoom: f32, x: f32, y: f32) -> View {
+        let max = 1.0 - 1.0 / zoom;
+        View { zoom, x: x.clamp(0.0, max), y: y.clamp(0.0, max) }
+    }
+
+    /// Multiplica a aproximação (de 1x a 8x) mantendo parado o ponto sob o cursor (`px`, `py`: 0 a 1 no quadro).
+    pub fn zoom_at(self, px: f32, py: f32, factor: f32) -> View {
+        let zoom = (self.zoom * factor).clamp(1.0, 8.0);
+        let (u, v) = (self.x + px / self.zoom, self.y + py / self.zoom);
+        View::clamped(zoom, u - px / zoom, v - py / zoom)
+    }
+
+    /// Arrasta a imagem; `dx`, `dy` são frações do quadro.
+    pub fn pan(self, dx: f32, dy: f32) -> View {
+        View::clamped(self.zoom, self.x - dx / self.zoom, self.y - dy / self.zoom)
+    }
+
+    /// Trecho visível em pixels: esquerda, topo, direita, base.
+    pub fn source(self, width: u32, height: u32) -> (i32, i32, i32, i32) {
+        let px = |v: f32, size: u32| (v * size as f32).round() as i32;
+        let side = 1.0 / self.zoom;
+        (px(self.x, width), px(self.y, height), px(self.x + side, width), px(self.y + side, height))
+    }
+
+    /// Cabe num inteiro, para a interface deixar na janela de vídeo e quem desenha ler.
+    pub fn pack(self) -> isize {
+        let part = |v: f32| (v * 65535.0).round() as u64;
+        (((self.zoom * 1000.0).round() as u64) | part(self.x) << 16 | part(self.y) << 32) as isize
+    }
+
+    /// Zero (janela sem nada guardado) é a imagem inteira.
+    pub fn unpack(packed: isize) -> View {
+        let bits = packed as u64;
+        let zoom = (bits & 0xFFFF) as f32 / 1000.0;
+        if zoom < 1.0 {
+            return View::default();
+        }
+        let part = |shift: u32| ((bits >> shift) & 0xFFFF) as f32 / 65535.0;
+        View::clamped(zoom.min(8.0), part(16), part(32))
     }
 }
 
@@ -166,17 +244,65 @@ mod tests {
 
     #[test]
     fn only_visible_channels_get_a_stream() {
-        let page = wanted(6, Grid::Four, 1, None);
-        assert_eq!(page.len(), SLOTS);
+        let six = [0, 1, 2, 3, 4, 5];
+        let none = Streams::default();
+        let page = wanted(&six, Grid::Four, 1, None, &none);
+        assert_eq!(page.len(), SLOTS + 1);
         assert!(page[0] == Some((4, Stream::Sub)) && page[1] == Some((5, Stream::Sub)));
         assert!(page[2..].iter().all(Option::is_none));
 
-        // ampliado: só o quadro 0, no stream principal
-        let zoom = wanted(6, Grid::Four, 1, Some(2));
-        assert!(zoom[0] == Some((2, Stream::Main)));
-        assert!(zoom[1..].iter().all(Option::is_none));
+        // ampliado: o mosaico continua conectado e o principal usa um quadro à parte
+        for channel in [4, 2] {
+            let zoom = wanted(&six, Grid::Four, 1, Some(channel), &none);
+            assert!(zoom[..SLOTS] == page[..SLOTS]);
+            assert!(zoom[SLOTS] == Some((channel, Stream::Main)));
+        }
+        // se o mosaico já toca o mesmo que a ampliação pediria, não há segunda conexão
+        let mut only_main = Streams::default();
+        only_main.no_sub(4);
+        assert!(wanted(&six, Grid::Four, 1, Some(4), &only_main)[SLOTS].is_none());
+        // fora da página, precisa da conexão
+        assert!(wanted(&six, Grid::Four, 0, Some(4), &only_main)[SLOTS].is_some());
 
-        assert!(wanted(0, Grid::Sixteen, 0, None).iter().all(Option::is_none));
+        assert!(wanted(&[], Grid::Sixteen, 0, None, &none).iter().all(Option::is_none));
+
+        // câmeras desabilitadas ficam fora e as outras ocupam os quadros em sequência
+        let some = wanted(&[1, 4, 5], Grid::Four, 0, None, &none);
+        assert!(some[0] == Some((1, Stream::Sub)) && some[1] == Some((4, Stream::Sub)) && some[2] == Some((5, Stream::Sub)));
+        assert!(some[3].is_none());
+    }
+
+    #[test]
+    fn the_biggest_grid_shows_the_32_cameras_at_once() {
+        assert_eq!(Grid::ALL.map(Grid::tiles), [1, 4, 9, 16, 25, 36]);
+        let all: Vec<usize> = (0..32).collect();
+        let slots = wanted(&all, Grid::ThirtySix, 0, None, &Streams::default());
+        assert_eq!((slots.len(), slots.iter().flatten().count()), (37, 32));
+        assert!(slots[31] == Some((31, Stream::Sub)) && slots[32].is_none());
+        assert_eq!(page_count(32, Grid::TwentyFive), 2);
+        assert_eq!(cells(Area { x: 0.0, y: 0.0, w: 600.0, h: 600.0 }, Grid::ThirtySix)[7], Area { x: 100.0, y: 100.0, w: 100.0, h: 100.0 });
+    }
+
+    #[test]
+    fn image_zoom_keeps_the_point_under_the_cursor_and_stays_inside() {
+        let whole = View::default();
+        assert_eq!(whole.source(320, 240), (0, 0, 320, 240));
+        // aproximar no meio mostra o meio
+        assert_eq!(whole.zoom_at(0.5, 0.5, 2.0).source(320, 240), (80, 60, 240, 180));
+        // no canto, o canto continua no lugar
+        assert_eq!(whole.zoom_at(1.0, 1.0, 2.0).source(320, 240), (160, 120, 320, 240));
+        // limite de 8x; afastar volta à imagem inteira
+        let near = whole.zoom_at(0.5, 0.5, 100.0);
+        assert_eq!(near.zoom, 8.0);
+        assert_eq!(near.zoom_at(0.1, 0.9, 0.001), whole);
+        // arrastar para a direita mostra o que está à esquerda, sem sair da imagem
+        let moved = whole.zoom_at(0.5, 0.5, 2.0).pan(0.1, 0.0);
+        assert_eq!(moved.source(320, 240), (64, 60, 224, 180));
+        assert_eq!(moved.pan(10.0, 10.0).source(320, 240), (0, 0, 160, 120));
+        // vai e volta pela janela de vídeo
+        let packed = View::unpack(moved.pack());
+        assert_eq!(packed.source(1920, 1080), moved.source(1920, 1080));
+        assert_eq!(View::unpack(0), whole);
     }
 
     #[test]
@@ -196,6 +322,18 @@ mod tests {
         assert!(s.pick(4, Sub) == Sub); // outra câmera não muda
         s.forget_failures();
         assert!(s.pick(3, Sub) == Sub);
+    }
+
+    #[test]
+    fn a_camera_without_sub_stream_uses_main_in_auto_and_gets_no_preview() {
+        let mut s = Streams::default();
+        assert!(s.pick(0, Stream::Sub) == Stream::Sub && s.preview(0, Stream::Main));
+        s.no_sub(0);
+        s.forget_failures(); // uma reconexão não esquece isto
+        assert!(s.pick(0, Stream::Sub) == Stream::Main && !s.preview(0, Stream::Main));
+        s.failed(0, Stream::Main);
+        assert!(s.pick(0, Stream::Main) == Stream::Main); // não volta ao extra que não existe
+        assert!(!s.preview(1, Stream::Sub));
     }
 
     #[test]
