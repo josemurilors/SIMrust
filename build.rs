@@ -28,12 +28,15 @@ fn ffmpeg(dir: &str) {
 
     // target\<perfil>\build\<pacote>\out -> target\<perfil>
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
-    let profile = out.ancestors().nth(3).unwrap();
+    // a pasta do perfil é a que contém "build": o número de níveis abaixo dela muda entre versões do Cargo
+    let profile = out.ancestors().find(|p| p.file_name().is_some_and(|n| n == "build")).and_then(Path::parent).unwrap();
+    // pastas de OUT_DIR declaradas aqui entram no PATH de `cargo test` e `cargo run`
+    println!("cargo:rustc-link-search=native={}", out.display());
     for entry in std::fs::read_dir(ffmpeg.join("bin")).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         if name.ends_with(".dll") && ["avcodec", "avutil", "swresample"].iter().any(|p| name.starts_with(p)) {
-            for folder in [profile.to_path_buf(), profile.join("deps")] {
+            for folder in [profile.to_path_buf(), profile.join("deps"), out.clone()] {
                 std::fs::create_dir_all(&folder).unwrap();
                 std::fs::copy(&path, folder.join(&name)).unwrap();
             }
