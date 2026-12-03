@@ -1,0 +1,10 @@
+[package]
+name = "simrust"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+libloading = "0.9"
+raw-window-handle = "0.6"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Security_Credentials", "Win32_Graphics_Gdi"] }
